@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+# Translation validation of llvm-air2agx, the .air / .metallib -> AGX path,
+# on a kernel as a front end writes it for the AIR target:
+#
+#   1. llc -mtriple=air -filetype=obj   kernel.ll -> kernel.metallib (the AIR
+#      Metal's driver takes: typed-pointer bitcode in the container)
+#   2. llvm-air2agx --emit=llvm / asm   kernel.metallib -> optimized AGX IR and
+#      its machine code, as the tool compiles them (agx-lower-air, -O3, llc)
+#   3. alive-tv kernel.air.ll kernel.agx.ll         AIR in the container -> AGX IR
+#   4. agx-tv --asm kernel.s kernel.agx.ll          AGX IR -> machine code
+#
+# so that the machine code refines the AIR the .metallib holds. (The AIR is
+# not the front end's kernel: the Metal pipeline packs its scalars into one
+# device buffer for Triton's host, a different signature; alive-tv compares
+# the front end with the portable AIR, tests/alive-tv/gpu.)
+#
+# alive2 does not read scoped alias metadata (!alias.scope, !noalias), which
+# the Metal pipeline gives the AIR: both sides lose it. That only drops UB
+# (aliasing the metadata rules out), so a proof without it still holds; a
+# transformation that needed it fails to verify.
+#
+#   air2agx-tv [-mcpu=agx-g14c] [--keep DIR] kernel.ll [alive-tv options...]
+#
+# LLC, OPT, LLVM_DIS, AIR2AGX and ALIVE_TV name the tools (default: on PATH).
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+LLC=${LLC:-llc}
+OPT=${OPT:-opt}
+LLVM_DIS=${LLVM_DIS:-llvm-dis}
+AIR2AGX=${AIR2AGX:-llvm-air2agx}
+ALIVE_TV=${ALIVE_TV:-alive-tv}
+cpu=agx-g14c
+keep=
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    -mcpu=*) cpu=${1#-mcpu=}; shift ;;
+    --keep) keep=$2; shift 2 ;;
+    *) break ;;
+  esac
+done
+in=$1; shift
+dir=${keep:-$(mktemp -d)}
+mkdir -p "$dir"
+k=$(basename "$in" .ll)
+
+"$LLC" -mtriple=air -filetype=obj "$in" -o "$dir/$k.metallib"
+"$AIR2AGX" --list "$dir/$k.metallib"
+"$AIR2AGX" -mcpu="$cpu" --emit=llvm "$dir/$k.metallib" -o "$dir/$k.agx.ll"
+"$AIR2AGX" -mcpu="$cpu" --emit=asm "$dir/$k.metallib" -o "$dir/$k.s"
+# The AIR as the tool reads it back from the container (opaque pointers).
+"$AIR2AGX" -O0 --emit=bc "$dir/$k.metallib" -o /dev/null
+python3 - "$dir/$k.metallib" "$dir/$k.air.bc" <<'EOF'
+import struct, sys
+d = open(sys.argv[1], 'rb').read()
+off, size = struct.unpack_from('<QQ', d, 72)
+open(sys.argv[2], 'wb').write(d[off:off + size])
+EOF
+"$LLVM_DIS" "$dir/$k.air.bc" -o "$dir/$k.air.ll"
+for f in "$dir/$k.air.ll" "$dir/$k.agx.ll"; do
+  sed -E -i 's/, !(alias\.scope|noalias) ![0-9]+//g' "$f"
+done
+# The parameters' readonly / writeonly, which -O3 infers where the buffers'
+# address spaces keep them apart, go too: alive2's canonical form has one address space, where a
+# constant and a device buffer may be one block. Without them the AGX IR is
+# more defined: as the target of step 3 and the source of step 4 the checks
+# are only stricter.
+sed -E -i '/^define /s/ (readonly|writeonly)//g' "$dir/$k.agx.ll"
+# Likewise the functions' memory(...) effects: a load of AGX's constant
+# address space reads nothing that changes, which alive2's one space cannot
+# know.
+sed -E -i '/^attributes /s/ memory\([^)]*\)//g' "$dir/$k.agx.ll"
+
+status=0
+echo "== AIR from the .metallib -> AGX IR ($k.air.ll -> $k.agx.ll)"
+"$ALIVE_TV" "$dir/$k.air.ll" "$dir/$k.agx.ll" "$@" || status=1
+echo "== AGX IR -> machine code"
+LLC=$LLC OPT=$OPT ALIVE_TV=$ALIVE_TV "$here/agx-tv" -mcpu="$cpu" \
+  --asm "$dir/$k.s" "$dir/$k.agx.ll" "$@" || status=1
+[[ -z $keep ]] && rm -rf "$dir"
+exit $status
