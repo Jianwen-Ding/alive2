@@ -816,8 +816,11 @@ static StateValue fm_poison(State &s, expr a, const expr &ap, expr b,
   if (nary >= 3)
     fp_c = fpty.getFloat(c);
 
+  bool keep_denormals = fmath.flags & FastMathFlags::KeepDenormals;
   if (!bitwise) {
-    auto fpdenormal = s.getFn().getFnAttrs().getFPDenormal(from_ty).input;
+    auto fpdenormal = keep_denormals
+                        ? FPDenormalAttrs::IEEE
+                        : s.getFn().getFnAttrs().getFPDenormal(from_ty).input;
     fp_a = handle_subnormal(s, fpdenormal, std::move(fp_a), /*mandatory=*/true);
     if (nary >= 2)
       fp_b = handle_subnormal(s, fpdenormal, std::move(fp_b), /*mandatory=*/true);
@@ -870,7 +873,9 @@ static StateValue fm_poison(State &s, expr a, const expr &ap, expr b,
     // by the mode of the result's type rather than that of the operands; these
     // differ for casts between floating-point types
     val = handle_subnormal(s,
-                           s.getFn().getFnAttrs().getFPDenormal(ty).output,
+                           keep_denormals
+                             ? FPDenormalAttrs::IEEE
+                             : s.getFn().getFnAttrs().getFPDenormal(ty).output,
                            std::move(val),
                            /*mandatory=*/false);
     val = ty.fromFloat(s, val, fpty, nary, a, b, c);
@@ -902,6 +907,46 @@ static StateValue fm_poison(State &s, expr a, const expr &ap,
   return fm_poison(s, std::move(a), ap, expr(), expr(), expr(), expr(),
                    [fn](auto &a, auto &b, auto &c, auto &rm) {return fn(a, rm);},
                    ty, fmath, rm, bitwise, flags_in_only, to_ty, 1);
+}
+
+
+// --fp-uf: the operation as an uninterpreted function of its operands' bits,
+// named after everything else that decides its result (type, fast-math flags,
+// rounding mode, denormal mode), so no floating point theory is involved. The
+// first two operands of a commutative operation are taken in the order of
+// their bits. Poison: the operands'; flags that add poison are in the name,
+// so a transformation that changes them fails to prove (conservative).
+static StateValue fp_uf_value(State &s, const char *op,
+                              vector<StateValue> args, const Type &ty,
+                              FastMathFlags fmath, FpRoundingMode rm,
+                              bool commutative) {
+  std::ostringstream name;
+  auto denormal = (fmath.flags & FastMathFlags::KeepDenormals)
+                    ? FPDenormalAttrs::IEEE
+                    : s.getFn().getFnAttrs().getFPDenormal(ty).output;
+  name << "fp_uf." << op << '.' << ty.bits() << ".f" << fmath.flags << ".r"
+       << (rm.isDefault() ? -1 : (int)rm.getMode()) << ".d" << (int)denormal;
+  vector<expr> vals;
+  AndExpr np;
+  for (auto &a : args) {
+    vals.push_back(a.value);
+    np.add(a.non_poison);
+  }
+  if (!rm.isDefault() && rm.isDynamic())
+    vals.push_back(s.getFpRoundingMode());
+  expr range = args[0].value;
+  if (commutative) {
+    // the operands in the order of their terms first (umin / umax are symmetric, so this changes no meaning):
+    // a transformation that only swaps them gives the same term in source and target, which the solver need
+    // not prove equal by case analysis (inside loops and memory it timed out on that)
+    expr x = vals[0], y = vals[1];
+    if (y.id() < x.id())
+      std::swap(x, y);
+    vals[0] = x.umin(y);
+    vals[1] = x.umax(y);
+  }
+  expr v = expr::mkUF(name.str(), vals, range);
+  return { std::move(v), np() };
 }
 
 StateValue FpBinOp::toSMT(State &s) const {
@@ -985,6 +1030,14 @@ StateValue FpBinOp::toSMT(State &s) const {
   }
 
   auto scalar = [&](const auto &a, const auto &b, const Type &ty) {
+    if (config::fp_uf && (op == FAdd || op == FSub || op == FMul ||
+                          op == FDiv || op == FRem)) {
+      static const char *names[] = {"fadd", "fsub", "fmul", "fdiv", "frem"};
+      unsigned k = op == FAdd ? 0 : op == FSub ? 1 : op == FMul ? 2
+                 : op == FDiv ? 3 : 4;
+      return fp_uf_value(s, names[k], {a, b}, ty, fmath, rm,
+                         /*commutative=*/k == 0 || k == 2);
+    }
     return fm_poison(s, a.value, a.non_poison, b.value, b.non_poison, fn,
                      ty, fmath, rm, bitwise);
   };
@@ -1697,6 +1750,9 @@ StateValue FpTernaryOp::toSMT(State &s) const {
 
   auto scalar = [&](const StateValue &a, const StateValue &b,
                     const StateValue &c, const Type &ty) {
+    if (config::fp_uf)
+      return fp_uf_value(s, op == FMA ? "fma" : "fmuladd", {a, b, c}, ty,
+                         fmath, rm, /*commutative=*/true);
     return fm_poison(s, a.value, a.non_poison, b.value, b.non_poison,
                      c.value, c.non_poison, fn, ty, fmath, rm, false);
   };
